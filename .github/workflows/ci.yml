@@ -1,0 +1,141 @@
+name: Build and test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: nginx 1.31.11
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping --host=127.0.0.1 --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      postgres:
+        image: postgres:13
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_INITDB_ARGS: --locale=C --encoding=UTF8
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+
+    env:
+      NGINX_VERSION: '1.31.11'
+      CC: gcc
+      NGX_BUILD_CC: gcc
+      JOBS: 3
+      NGX_BUILD_JOBS: 3
+      TEST_NGINX_SLEEP: '0.006'
+      DRIZZLE_VERSION: '2011.07.21'
+      LIBDRIZZLE_PREFIX: ${{ github.workspace }}/work/drizzle
+      LIBDRIZZLE_INC: ${{ github.workspace }}/work/drizzle/include/libdrizzle-1.0
+      LIBDRIZZLE_LIB: ${{ github.workspace }}/work/drizzle/lib
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates cpanminus git wget \
+            libpcre2-dev libpq-dev zlib1g-dev
+
+      - name: Clone build and test dependencies
+        run: |
+          git clone --depth=1 https://github.com/openresty/openresty.git ../openresty
+          git clone --depth=1 https://github.com/openresty/no-pool-nginx.git ../no-pool-nginx
+          git clone --depth=1 https://github.com/openresty/openresty-devel-utils.git
+          git clone --depth=1 https://github.com/openresty/test-nginx.git
+          git clone --depth=1 https://github.com/openresty/ngx_devel_kit.git ../ndk-nginx-module
+          git clone --depth=1 https://github.com/openresty/echo-nginx-module.git ../echo-nginx-module
+          git clone --depth=1 https://github.com/openresty/nginx-eval-module.git ../eval-nginx-module
+          git clone --depth=1 https://github.com/openresty/xss-nginx-module.git ../xss-nginx-module
+          git clone --depth=1 https://github.com/openresty/set-misc-nginx-module.git ../set-misc-nginx-module
+          git clone --depth=1 https://github.com/openresty/array-var-nginx-module.git ../array-var-nginx-module
+          git clone --depth=1 https://github.com/openresty/drizzle-nginx-module.git ../drizzle-nginx-module
+          git clone --depth=1 https://github.com/calio/form-input-nginx-module.git ../form-input-nginx-module
+          git clone --depth=1 https://github.com/openresty/ngx_postgres.git ../postgres-nginx-module
+
+      - name: Install Perl test dependencies
+        run: |
+          sudo cpanm --notest --installdeps ./test-nginx
+
+      - name: Download nginx source
+        run: |
+          mkdir -p ~/work
+          wget -q -O "$HOME/work/nginx-$NGINX_VERSION.tar.gz" \
+            "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz"
+
+      - name: Cache libdrizzle source
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: download-cache
+          key: drizzle-source-${{ env.DRIZZLE_VERSION }}
+
+      - name: Build libdrizzle
+        run: |
+          mkdir -p download-cache
+          archive="drizzle7-$DRIZZLE_VERSION.tar.gz"
+          if [ ! -f "download-cache/$archive" ]; then
+            wget -q -P download-cache \
+              "https://github.com/openresty/openresty-deps-prebuild/releases/download/v20230902/$archive"
+          fi
+          tar -xzf "download-cache/$archive"
+          cd "drizzle7-$DRIZZLE_VERSION"
+          ./configure --prefix="$LIBDRIZZLE_PREFIX" --without-server
+          make -j"$JOBS" libdrizzle-1.0
+          make install-libdrizzle-1.0
+
+      - name: Initialize test databases
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec -i "$MYSQL_CONTAINER" mysql -uroot <<'SQL'
+          CREATE DATABASE ngx_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+          CREATE USER 'ngx_test'@'%' IDENTIFIED WITH mysql_native_password BY 'ngx_test';
+          GRANT ALL ON ngx_test.* TO 'ngx_test'@'%';
+          SQL
+          docker exec -i "$POSTGRES_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE ngx_test LOGIN PASSWORD 'ngx_test';
+          CREATE DATABASE ngx_test OWNER ngx_test;
+          SQL
+
+      - name: Build nginx
+        run: |
+          export PATH="$PWD/work/nginx/sbin:$PWD/openresty-devel-utils:$PATH"
+          export LD_LIBRARY_PATH="$LIBDRIZZLE_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          bash util/build.sh "$NGINX_VERSION"
+          nginx -V
+
+      - name: Run tests
+        run: |
+          export PATH="$PWD/work/nginx/sbin:$PWD/openresty-devel-utils:$PATH"
+          export LD_LIBRARY_PATH="$LIBDRIZZLE_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          prove -I. -Itest-nginx/lib -r t
